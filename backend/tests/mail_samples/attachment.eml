@@ -1,0 +1,17 @@
+From: Unit-A <A@sample.invalid>
+To: box@sample.invalid
+Date: Fri, 18 Dec 2026 01:02:03 +0000
+Subject: File
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=sample
+
+--sample
+Content-Type: text/plain
+
+Draft
+--sample
+Content-Type: text/plain
+Content-Disposition: attachment; filename="notes.txt"
+
+Private attachment
+--sample--

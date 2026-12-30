@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chengtai"
+version = "0.2.0"
+description = "澄台 · 本地 AI 工作伙伴"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.115.14",
+    "pydantic>=2,<3",
+    "uvicorn==0.35.0",
+]
+
+[project.optional-dependencies]
+test = ["httpx==0.28.1"]
+build = ["pyinstaller==6.22.3", "pywebview==6.2.1"]
+
+[tool.setuptools.packages.find]
+include = ["chengtai*"]
+
+[tool.setuptools.package-data]
+chengtai = ["migrations/*.sql", "plugins/*/manifest.json"]

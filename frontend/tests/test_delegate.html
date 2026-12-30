@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>委托与验收组件测试</title>
+  <div id="app"></div>
+  <output id="result">正在验证委托与验收</output>
+  <style>#result { position: fixed; bottom: 0; left: 0; background: var(--bg); }</style>
+  <script type="module">
+    import { mount, tick } from 'svelte'
+    import App from '../src/App.svelte'
+    import '../src/style.css'
+
+    const target = document.querySelector('#app')
+    const result = document.querySelector('#result')
+    const budget = { max_steps: 12, max_minutes: 10, max_tokens: 60000, max_output_chars: 20000 }
+    const endpoint = { id: 'ep', model: 'sample', base_url: 'https://test.example.invalid/v1', external: true }
+    const run = { id: 'run', state: 'failed', attempt: 1, endpoint, budget, last_event_seq: 1, usage: {
+      steps: 1, seconds: 5, output_chars: 0, tokens: 42, estimated: false,
+    }, open_questions: [], checks: [], failure: { code: 'model_timeout', message: '等待模型响应超时，请重试。',
+      retryable: true, fix: { label: '重试', action: 'retry' }, detail: {} } }
+    const item = { kind: 'task', id: 'task', version: 1, context_version: 1, status: 'pending', title: '核对上线清单', source: null,
+      project: { registered: false, current: null, origin: null, basis: null, candidates: [], remember: [] },
+      due_at: null, sensitive: false, note: null, messages: [], brief: null, latest_run: null, active_run: null,
+      enabled_agents: [], default_budget: budget, finals: [],
+      delegate_endpoint: endpoint, artifacts: [], verdicts: [], final: null, acceptance_suggestions: ['注明回滚项'] }
+    const artifact = { id: 'art', kind: 'text', name: '回复草稿', version: 1, body: '核对完毕', context_version: 1, author: 'agent' }
+    const reviewRun = { ...run, state: 'succeeded', brief_version: 1, last_event_seq: 102, failure: null, open_questions: ['请补充日期'],
+      checks: [{ id: 'b', passed: false, reason: '当前 4 字，上限 3 字' }] }
+    const card = { ...item, id: 'other', status: 'review', run: reviewRun, latest_run: reviewRun, stale: [], artifacts: [artifact],
+      brief: { goal: '写一份核对结果', version: 1, inputs: [], constraints: budget, permissions: ['model'],
+        deliverables: [{ kind: 'text', name: '回复草稿' }],
+        acceptance: [{ id: 'a', type: 'manual', text: '逐条核对' },
+        { id: 'b', type: 'auto', text: '限制 3 字', check: 'max_chars', value: 3, target: '回复草稿' }] } }
+    const other = { ...card, id: 'stale', stale: ['brief_changed'], title: '变更的委托单' }
+    const queue = () => [card, other].filter(row => row.status === 'review')
+    let proposal
+    let confirmed = false
+    const page = (items) => Response.json({ items, total: items.length, next_cursor: null })
+    window.fetch = async (url, options = {}) => {
+      const { pathname: path, searchParams } = new URL(url, location.href)
+      const data = options.body && JSON.parse(options.body)
+      if (path === '/api/settings') return Response.json({ default_budget: budget })
+      if (path === '/api/projects/summary') return Response.json({ projects: [], unassigned: 0 })
+      if (path === '/api/settings/projects') return Response.json({ projects: [] })
+      if (path === '/api/today') return Response.json({ running: [] })
+      if (path === '/api/settings/sources') return Response.json({ sources: [], plugins: [] })
+      if (path === '/api/digest') return Response.json({mode:'list', entries:[], counts:{}, task:null})
+      if (path === '/api/threads/summary') return Response.json({count:1})
+      if (path === '/api/messages') return page([])
+      if (path === '/api/items') {
+        if (searchParams.get('kind') !== 'task') return page([])
+        return page(searchParams.get('status') === 'review' ? queue() : [item, card, other])
+      }
+      if (path === '/api/items/task') return Response.json(item)
+      if (path === '/api/items/other') return Response.json(card)
+      if (path === '/api/items/task/brief') {
+        check(options.method === 'PUT' && data.version === 1 && data.permissions.join() === 'model', '委托单版本或权限')
+        check(data.acceptance.length === 2 && data.acceptance[1].target === '回复草稿' &&
+          data.acceptance[1].value === 3 && data.acceptance[1].check === 'max_chars', '程序核对参数')
+        item.brief = { ...data, version: 1 }
+        return Response.json({ version: ++item.version, brief_version: 1 })
+      }
+      if (path === '/api/items/task/runs') {
+        check(data.version === item.version && data.brief_version === 1, '运行版本')
+        item.status = 'in_progress'
+        item.active_run = item.latest_run = { ...run, state: 'queued', failure: null }
+        return Response.json({ run_id: run.id, version: ++item.version }, { status: 202 })
+      }
+      if (path === '/api/runs/run') {
+        item.status = 'rejected'
+        item.active_run = null
+        item.latest_run = run
+        item.version++
+        return Response.json(run)
+      }
+      if (path === '/api/items/task/artifacts') {
+        item.artifacts = [{ ...artifact, body: data.body, author: 'user' }]
+        item.status = 'in_progress'
+        item.version++
+        return Response.json({ artifact_id: artifact.id, version: 1, learning: 'unchanged' })
+      }
+      if (path === '/api/review') {
+        const rows = queue()
+        const start = Number(searchParams.get('cursor'))
+        const limit = Number(searchParams.get('limit') ?? 30)
+        return Response.json({ items: rows.slice(start, start + limit), total: rows.length, next_cursor: null })
+      }
+      if (path === '/api/runs/run/events') {
+        const after = Number(searchParams.get('after_seq'))
+        const limit = Number(searchParams.get('limit'))
+        const entries = [{ seq: 1, type: 'model', ref: 'events/1.json', payload: { seconds: 5, tokens: 42 } },
+          { seq: 2, type: 'tool_call', payload: { command: 'echo demo' } },
+          { seq: 3, type: 'tool_result', payload: { exit_code: 0 } },
+          ...Array.from({ length: 99 }, (_, index) => ({ seq: index + 4, type: 'note', payload: { summary: '记录' } }))]
+        return page(entries.slice(after, after + limit))
+      }
+      if (path === '/api/runs/run/events/1') return Response.json({ detail: { request: { model: 'sample' }, response: { summary: '核对已完成' } } })
+      if (path === '/api/operations') {
+        proposal = { id: 'op', params: data.params, pins: { context_version: 1, brief_version: 1 },
+          preview: { action: data.params.action, name: artifact.name, version: 1, closed: data.params.closed, message_count: 1 } }
+        return Response.json(proposal)
+      }
+      if (path === '/api/operations/op/cancel') return Response.json({ status: 'cancelled' })
+      if (path === '/api/operations/op/confirm') {
+        if (proposal.params.action === 'accept_with_edits') {
+          const edited = { ...artifact, id: 'edit', version: 2, author: 'user', body: proposal.params.artifacts[0].body }
+          card.final = edited
+          card.finals = [edited]
+          card.status = proposal.params.closed ? 'done' : 'in_progress'
+          card.verdicts = [{ artifact_id: edited.id, artifact_ids: [edited.id] }]
+          card.artifacts = [artifact, edited]
+          card.version++
+          other.status = 'rejected'
+          return Response.json({ status: 'done' })
+        }
+        confirmed = true
+        item.status = 'done'
+        item.final = item.artifacts[0]
+        item.finals = [item.final]
+        item.verdicts = [{ artifact_id: artifact.id, artifact_ids: [artifact.id] }]
+        item.version++
+        return Response.json({ status: 'done' })
+      }
+      throw new Error('未定义请求 ' + path)
+    }
+    const find = selector => [...target.querySelectorAll(selector)].find(el => !el.closest('[hidden]'))
+    const button = label => [...target.querySelectorAll('button')].find(el => !el.closest('[hidden]') &&
+      (el.ariaLabel === label || el.textContent.trim() === label))
+    function check(value, message) { if (!value) throw new Error(message) }
+    async function wait(read, label) {
+      for (let i = 0; i < 300; i++) {
+        await tick()
+        if (read()) return read()
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('未找到 ' + label)
+    }
+    async function click(label) {
+      const control = await wait(() => button(label) && !button(label).disabled && button(label), label)
+      control.click()
+      await tick()
+    }
+    async function fill(label, value) {
+      const field = await wait(() => find('[aria-label="' + label + '"]'), label)
+      field.value = value
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+      await tick()
+    }
+    try {
+      mount(App, { target })
+      await click('任务')
+      const task = await wait(() => find('li button'), '任务行')
+      task.click()
+      await click('委托')
+      await wait(() => button('保存并委托'), '保存并委托')
+      check(button('保存并委托').disabled, '空标准可提交')
+      await click('加入')
+      check(find('[aria-label="验收标准 1"]').value === '注明回滚项' && !button('加入'), '加入委托建议失败')
+      await fill('验收标准 1', '核对时间')
+      await click('添加标准')
+      const modes = [...target.querySelectorAll('.brief button')].filter(el => el.textContent === '程序')
+      modes[1].click()
+      await fill('验收标准 2', '控制字数')
+      await fill('核对参数 2', '3')
+      await click('保存并委托')
+      await wait(() => target.innerText.includes('排队中') && button('取消运行'), '排队与取消入口')
+      await wait(() => target.innerText.includes('等待模型响应超时'), '超时提示')
+      check(target.innerText.includes('42 / 60000') && target.innerText.includes('test.example.invalid'), '用量与去向')
+      await click('改为手写')
+      await fill('交付物正文', '手写核对结果')
+      await click('保存交付物')
+      await click('通过并完成')
+      await click('确认')
+      await wait(() => confirmed && find('[aria-label="定稿"]')?.value === '手写核对结果', '手写定稿')
+      check(!button('重试'), '已定稿任务仍允许重试委托')
+      await click('验收')
+      await wait(() => button('打回重做'), '验收卡')
+      const sections = [...target.querySelectorAll('[aria-label="验收卡"] section h2')].map(el => el.textContent.trim())
+      check(sections.length === 4 && ['目标','清单','交付物','过程'].every((label, i) => sections[i].startsWith(label)), '四块顺序')
+      check(target.innerText.includes('请补充日期') && button('通过并完成').disabled, '未决问题与核对')
+      await click('展开')
+      await wait(() => button('加载更早的轨迹'), '分页入口')
+      check(find('.timeline summary').textContent.includes('echo demo'), '跨页丢失命令')
+      check(target.querySelectorAll('.timeline li').length === 100, '首屏轨迹条数异常')
+      await click('加载更早的轨迹')
+      await wait(() => target.querySelectorAll('.timeline li').length === 101, '载入之前的事件')
+      const step = await wait(() => find('.timeline summary'), '过程记录')
+      step.click()
+      await wait(() => target.innerText.includes('核对已完成'), '步骤输入和输出')
+      await click('收起')
+      await click('下一张')
+      await wait(() => target.innerText.includes('委托单已修改'), '过期提示')
+      check(button('通过').disabled, '过期仍能通过')
+      await click('上一张')
+      await click('打回重做')
+      check(button('确认打回').disabled, '空理由可打回')
+      await fill('打回理由', '请写明时间')
+      await click('确认打回')
+      await wait(() => find('dialog'), '打回确认')
+      check(proposal.params.reason === '请写明时间' && proposal.params.action === 'reject', '打回参数')
+      find('dialog .secondary').click()
+      await wait(() => !find('dialog'), '关闭面板')
+      await click('取消打回')
+      find('[aria-label="逐条核对"]').click()
+      await tick()
+      check(button('通过并完成').disabled, '程序核对失败时未要求明确确认')
+      find('[aria-label="仍确认 限制 3 字"]').click()
+      await tick()
+      check(!button('通过并完成').disabled, '两类核对未合并')
+      const shortcut = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, cancelable: true })
+      check(!window.dispatchEvent(shortcut), '快捷键未拦截')
+      await wait(() => find('dialog'), '快捷键确认面板')
+      check(proposal.params.action === 'accept' && proposal.params.closed && proposal.params.checklist.length === 2, '通过并完成参数')
+      find('dialog .secondary').click()
+      await wait(() => !find('dialog'), '取消验收')
+      find('[aria-label="仍确认 限制 3 字"]').click()
+      await tick()
+      await fill('编辑交付物', '初改')
+      await click('以后都这样')
+      await click('撤销修改')
+      await fill('编辑交付物', '完成')
+      check(button('就这一次').getAttribute('aria-pressed') === 'true', '撤销后沿用了上次效力')
+      await click('修改后通过')
+      await wait(() => find('dialog'), '修改后通过确认')
+      check(proposal.params.action === 'accept_with_edits' && proposal.params.artifacts[0].body === '完成', '修改版未进入提案')
+      await click('确认')
+      await wait(() => find('[aria-label="定稿"]')?.value === '完成', '队列清空后在任务页取回编辑版')
+      check(!button('去验收') && target.innerText.includes('定稿已保存'), '任务状态或定稿提示过期')
+      result.textContent = '通过 · 委托、超时转手写、定稿、四块验收、翻页、打回和修改后通过'
+    } catch (error) {
+      result.textContent = '失败 · ' + error.message
+    }
+  </script>
+</html>

@@ -1,0 +1,7 @@
+{
+  "id": "push", "name": "本机推送",
+  "category": "其他", "icon": "link",
+  "description": "由本机脚本投递文本，创建端点时生成独立密钥用于验签。",
+  "triage": "each", "requires_secret": true, "generated_secret": true,
+  "secret_label": "推送密钥", "fields": []
+}

@@ -1,0 +1,4 @@
+{
+  "id": "manual", "name": "手动输入", "builtin": true,
+  "description": "在收件箱粘贴消息。", "fields": [], "requires_secret": false, "triage": "each"
+}

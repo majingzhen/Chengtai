@@ -1,0 +1,6 @@
+{
+  "id":"fake_plugin", "name":"模拟来源", "triage":"each", "requires_secret":true,
+  "description":"读取模拟来信", "account_field":"account",
+  "fields":[{"name":"account","type":"text","label":"账号","required":true},
+            {"name":"period","type":"integer","label":"周期","required":true,"initial":90,"min":60}]
+}

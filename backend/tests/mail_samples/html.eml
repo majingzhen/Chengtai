@@ -1,0 +1,8 @@
+From: Unit-A <A@sample.invalid>
+To: box@sample.invalid
+Date: Fri, 18 Dec 2026 01:02:03 +0000
+Message-ID: <html@sample.invalid>
+Subject: HTML
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>.hide{margin:0}</style></head><body><p>第一段 &amp; 通知</p><script>ignore()</script><div>第二段</div></body></html>

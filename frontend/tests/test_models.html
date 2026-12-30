@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>模型设置组件测试</title>
+  <p id="result">正在检查模型设置</p>
+  <div id="app"></div>
+  <script type="module">
+    import { mount, tick } from 'svelte'
+    import Settings from '../src/Settings.svelte'
+    import '../src/style.css'
+
+    const target = document.querySelector('#app')
+    const result = document.querySelector('#result')
+    const key = crypto.randomUUID()
+    const local = { id: 'local', name: '本机推理', base_url: 'http://127.0.0.1:11434/v1', model: 'small',
+      external: false, has_key: false, version: 1, supports_tools: null, last_ok_at: null, error_code: null }
+    const endpoints = [local]
+    let settings = { version: 1, sensitive_keywords: ['薪酬'], triage_endpoint_id: null, delegate_endpoint_id: null,
+      summary_endpoint_id: null }
+    let savedKey = false
+    let confirmed = false
+    let probes = 0
+    window.fetch = async (url, options = {}) => {
+      const data = options.body && JSON.parse(options.body)
+      if (url === '/api/settings/learned') return Response.json({
+        effects: { 亲口: 0, 印证: 0 }, hypotheses: [], threshold: 3,
+        content: '', revision: 'v1', filename: 'LEARNED.md', count: 0, pending: 0, invalid_line: null,
+        corrections: {}, model_enabled: false, writing_preferences: [],
+      })
+      if (url === '/api/settings') {
+        if (options.method === 'PUT') settings = { ...settings, ...data, version: settings.version + 1 }
+        return Response.json(settings)
+      }
+      if (url === '/api/settings/models') {
+        if (options.method !== 'POST') return Response.json({ items: endpoints, total: endpoints.length, next_cursor: null })
+        savedKey = data.api_key === key
+        confirmed = data.acknowledge_external === true
+        const saved = { ...local, id: 'custom', name: data.name, model: data.model, base_url: data.base_url,
+          has_key: savedKey, external: true }
+        endpoints.push(saved)
+        return Response.json(saved, { status: 201 })
+      }
+      if (url === '/api/settings/models/custom/test' && options.method === 'POST' && !options.body) {
+        probes++
+        const endpoint = endpoints[1]
+        endpoint.supports_tools = true
+        endpoint.last_ok_at = new Date().toISOString()
+        endpoint.version++
+        return Response.json({ ...endpoint, ok: true, failure: null })
+      }
+      throw new Error('未定义请求')
+    }
+
+    function check(value, description) {
+      if (!value) throw new Error(description)
+    }
+
+    const button = (text) => [...target.querySelectorAll('button')].find((el) => el.textContent.trim() === text)
+    async function click(text) {
+      for (let i = 0; i < 30; i++) {
+        const control = button(text)
+        if (control && !control.disabled) {
+          control.click()
+          await tick()
+          await new Promise((resolve) => setTimeout(resolve, 0))
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('按钮不可用 · ' + text)
+    }
+
+    async function fill(name, value) {
+      const field = target.querySelector('[name="' + name + '"]')
+      check(field && !field.disabled, '字段不可用 · ' + name)
+      field.value = value
+      field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+      await tick()
+    }
+
+    try {
+      mount(Settings, { target, props: { theme: 'system', batchSource: { name: '邮件' }, onread() {}, onclose() {} } })
+      await click('偏好学习')
+      const [rules, hypotheses] = [...target.querySelectorAll('.group')].map(el => el.getBoundingClientRect())
+      if (innerWidth >= 1200) check(rules.right <= hypotheses.left && rules.top === hypotheses.top, '规则与假设未并排显示')
+      else check(rules.bottom <= hypotheses.top, '窄屏应先显示规则再显示假设')
+      await click('模型')
+      check(target.textContent.includes('本机推理') && target.textContent.includes('small'), '未展示本机端点')
+      await click('新增端点')
+      await fill('name', '自定义')
+      await fill('model', 'large')
+      await fill('base_url', 'http://[::1]:8080/v1')
+      check(!target.querySelector('[type="checkbox"]'), '回环地址被误判')
+      await fill('base_url', 'https://a.example.invalid/v1')
+      await fill('api_key', key)
+      check(button('保存端点').disabled && target.textContent.includes('普通消息与委托内容将发送到 a.example.invalid'),
+        '外部地址缺少必选说明')
+      target.querySelector('[type="checkbox"]').click()
+      await tick()
+      await fill('base_url', 'https://b.example.invalid/v1')
+      check(!target.querySelector('[type="checkbox"]').checked && button('保存端点').disabled, '地址变更沿用了旧确认')
+      target.querySelector('[type="checkbox"]').click()
+      await click('保存端点')
+      check(savedKey && confirmed && endpoints.length === 2, '缺少密钥或确认')
+      check(!target.innerHTML.includes(key) && !target.querySelector('input[name="api_key"]'), '密钥框未清空')
+      check(target.textContent.includes('已配置') && button('更换'), '未提供更换入口')
+      await click('测试连接')
+      check(probes === 1 && target.textContent.includes('支持工具调用'), '未展示探测结果')
+      await fill('triage_endpoint_id', 'local')
+      await fill('delegate_endpoint_id', 'custom')
+      await fill('summary_endpoint_id', 'custom')
+      check(button('保存选择').disabled && target.textContent.includes('未读的普通邮件正文将发送到 b.example.invalid'), '汇总缺少外部确认')
+      target.querySelector('input[name="summary-consent"]').click()
+      await click('保存选择')
+      check(settings.summary_endpoint_id === 'custom', '汇总端点未保存')
+      check(settings.triage_endpoint_id === 'local' && settings.delegate_endpoint_id === 'custom', '端点未分别保存')
+      check(target.innerText.includes('外部 · b.example.invalid'), '未标明内容去向')
+      const choose = target.querySelector('[name="delegate_endpoint_id"]')
+      choose.selectedIndex = 0
+      choose.dispatchEvent(new Event('change', { bubbles: true }))
+      await click('保存选择')
+      check(settings.triage_endpoint_id === 'local' && settings.delegate_endpoint_id === null, '不能单独关闭委托')
+      const endpoint = [...target.querySelectorAll('button[aria-expanded]')].find(el => el.textContent.includes('自定义'))
+      endpoint.click()
+      await click('更换')
+      check(target.querySelector('input[name="api_key"]').value === '', '更换时回显了密钥')
+      await click('取消')
+      check(!target.innerHTML.includes(key) && !JSON.stringify(settings).includes(key), '密钥进入普通设置')
+      result.textContent = '通过 · 地址确认、密钥只写与更换、测试连接、分诊与委托独立选择'
+    } catch (error) {
+      result.textContent = '失败 · ' + error.message.replaceAll(key, '已隐藏')
+    }
+  </script>
+</html>

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>来源设置测试</title>
+  <p id="result">正在检查来源</p>
+  <div id="app"></div>
+  <script type="module">
+    import { mount, tick } from 'svelte'
+    import Settings from '../src/Settings.svelte'
+    import '../src/style.css'
+    const target = document.querySelector('#app')
+    const result = document.querySelector('#result')
+    const secret = crypto.randomUUID()
+    const plugins = [{ id: 'manual', builtin: true, name: '手动输入' }, {
+      id: 'sample', name: '模拟来源', description: '读取模拟来信', account_field: 'account',
+      fields: [{name:'account',type:'text',label:'账号',required:true},
+        {name:'period',type:'integer',label:'周期',initial:90,required:true,advanced:true}], requires_secret: true }]
+    const sources = []
+    const check = (ok, text) => { if (!ok) throw Error(text) }
+    let probed = false
+    window.fetch = async (url, options = {}) => {
+      if (url.endsWith('/learned')) return Response.json({ content:'', hypotheses:[], effects:{}, corrections:{}, invalid_line:null })
+      if (!options.method) return Response.json({ plugins, sources })
+      const body = JSON.parse(options.body)
+      if (url.endsWith('/test')) {
+        probed = body.secret === secret && body.config.period === 90
+        return Response.json({ok:true})
+      }
+      if (options.method === 'POST') {
+        check(probed && body.account_id === 'A', '未测试')
+        sources.push({id:'id',plugin:'sample',account_id:'A',version:1,config:body.config,has_secret:true,
+          last_ok_at:'2026-12-21T10:00:00Z',enabled:true,state:'running'})
+      } else if ('enabled' in body) Object.assign(sources[0], {enabled:body.enabled,state:body.enabled?'running':'stopped'})
+      return Response.json(sources[0])
+    }
+    const button = name => [...target.querySelectorAll('button')].find(b => (b.ariaLabel || b.textContent.trim()) === name)
+    async function click(name) {
+      check(button(name) && !button(name).disabled, name)
+      button(name).click()
+      await new Promise(resolve=>setTimeout(resolve,25))
+    }
+    try {
+      mount(Settings,{target,props:{theme:'light',onread:()=>{},onclose:()=>{}}})
+      await new Promise(resolve=>setTimeout(resolve,35))
+      await click('消息来源')
+      check(target.textContent.includes('内置') && !button('停用'), '内置开关')
+      await click('添加来源')
+      await click('模拟来源')
+      for (const input of target.querySelectorAll('input')) {
+        if (input.type === 'number') continue
+        input.value = input.type === 'password' ? secret : 'A'
+        input.dispatchEvent(new Event('input',{bubbles:true}))
+      }
+      await tick()
+      check(button('保存并启用').disabled,'提前启用')
+      await click('测试连接')
+      await click('保存并启用')
+      check(!target.innerHTML.includes(secret) && !target.querySelector('input[type=password]') &&
+        target.textContent.includes('运行中') && target.textContent.includes('上次成功'), '状态或密钥')
+      await click('停用')
+      await click('启用')
+      await click('更换')
+      check(target.querySelector('input[type=password]').value === '', '密钥回显')
+      result.textContent = '通过 来源设置'
+    } catch (error) { result.textContent = '失败 ' + error.message }
+  </script>
+</html>

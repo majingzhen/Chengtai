@@ -1,0 +1,24 @@
+{
+  "id": "github",
+  "name": "GitHub Issues",
+  "category": "代码协作",
+  "icon": "project",
+  "repo_host": "github.com",
+  "description": "从 GitHub 仓库只读收取 issue、评论和关闭或重开提醒。",
+  "notice": "请使用仅授权所选仓库、具有 Issues 只读权限的细粒度 Token。每次测试都会核对账号并检查仓库读取权限。",
+  "triage": "batch",
+  "threaded": true,
+  "custom_validation": true,
+  "requires_secret": true,
+  "secret_label": "GitHub Token",
+  "account_field": "username",
+  "fields": [
+    {"name": "username", "type": "text", "label": "GitHub 用户名", "required": true, "lowercase": true},
+    {"name": "repos", "type": "text", "label": "仓库列表", "placeholder": "owner/repo，每行一个或使用英文逗号分隔", "required": true, "multiline": true, "reset_progress": true},
+    {"name": "scope", "type": "select", "label": "收取范围", "required": true, "initial": "all", "reset_progress": true,
+      "options": [{"value": "all", "label": "全部"}, {"value": "assigned", "label": "指派给我"}, {"value": "label", "label": "指定标签"}]},
+    {"name": "label", "type": "text", "label": "标签", "placeholder": "指定标签时填写，例如 bug", "required": false, "reset_progress": true},
+    {"name": "interval", "type": "integer", "label": "查看间隔（分钟）", "required": true, "initial": 5, "min": 1, "max": 1440, "advanced": true},
+    {"name": "days", "type": "integer", "label": "首次回溯天数", "required": true, "initial": 7, "min": 1, "max": 90, "advanced": true, "reset_progress": true}
+  ]
+}

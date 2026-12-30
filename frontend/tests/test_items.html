@@ -1,0 +1,917 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>事项与确认面板验收</title>
+  <ol id="results"></ol>
+  <div id="app"></div>
+  <script type="module">
+    import { mount, tick, unmount } from 'svelte'
+    import App from '../src/App.svelte'
+    import '../src/style.css'
+
+    const target = document.querySelector('#app')
+    const results = document.querySelector('#results')
+    const fetchOriginal = window.fetch
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const message = {
+      id: 'letter', source: 'manual', sender: '林岚', chat_name: '项目群', read: false,
+      summary: '不可泄露的摘要', category: 'action', sensitive: true,
+      msg_time: '2026-01-01T10:00:00Z', received_at: '2026-01-01T10:00:00Z',
+    }
+    const todo = { project: { registered: false, current: null, origin: null, basis: null, candidates: [], remember: [] },
+      id: 'item', title: '核对清单', source: 'manual', due_at: '2030-01-02T08:00:00Z', created_at: message.msg_time,
+      kind: 'todo', status: 'in_progress', version: 3, sensitive: false, note: '原说明',
+      messages: [{ ...message, sensitive: false, role: 'primary', content: '请核对新版清单' }],
+      enabled_agents: [], artifacts: [], verdicts: [], finals: [], final: null, context_version: 1,
+    }
+    const final = { id: 'a', name: '回复草稿', body: '接受的版本\n保留原文', version: 1, author: 'user', context_version: 1 }
+    const candidate = { ...final, id: 'b', version: 2, body: '新候选' }
+    let item
+    let post
+    let reads
+    let queries
+    let failRead
+    let writes
+    let itemQueries
+
+    function check(condition, reason) {
+      if (!condition) throw new Error(reason)
+    }
+
+    const find = (selector) => [...target.querySelectorAll(selector)].find((el) => !el.closest('[hidden]'))
+    const button = (label) => [...target.querySelectorAll('button')].find((el) =>
+      !el.closest('[hidden]') && (el.ariaLabel === label || el.textContent.trim() === label))
+
+    async function waitFor(read, description) {
+      for (let i = 0; i < 25; i++) {
+        await tick()
+        if (read()) return read()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('未找到' + description)
+    }
+
+    async function click(label) {
+      const control = await waitFor(() => button(label), label)
+      check(!control.disabled, label + '不可用')
+      control.click()
+      await tick()
+    }
+
+    const itemLabels = { todo: '待办', task: '任务' }
+    const currentPage = (name) => button(name)?.getAttribute('aria-current') === 'page'
+    const itemCount = (name) => Number(button(name)?.querySelector('.muted')?.textContent ?? 0)
+    const itemList = (kind) => find('[aria-label="' + itemLabels[kind] + '列表"]')
+    const visibleRows = (kind) => [...itemList(kind).querySelectorAll('li')]
+
+    function itemPage(params, all) {
+      itemQueries.push(params)
+      const status = params.get('status')
+      const matching = all.filter((entry) => {
+        if (params.has('kind') && params.get('kind') !== entry.kind) return false
+        if (params.has('waiting') && params.get('waiting') !== String(!!entry.waiting_who)) return false
+        if (status === 'history') return ['done', 'skipped', 'cancelled'].includes(entry.status)
+        return !status || entry.status === status
+      })
+      const start = Number(params.get('cursor'))
+      const end = start + Number(params.get('limit') ?? 30)
+      return Response.json({ items: matching.slice(start, end), total: matching.length,
+        next_cursor: end < matching.length ? String(end) : null })
+    }
+
+    async function openItem() {
+      await click(itemLabels[item.kind])
+      const row = await waitFor(() => itemList(item.kind)?.querySelector('li .entry'), '事项行')
+      row.click()
+      await waitFor(() => find('[aria-label="事项详情"] h1'), '事项详情')
+    }
+
+    async function test(name, run, letter = message, others = []) {
+      const report = document.createElement('li')
+      results.append(report)
+      item = structuredClone(todo)
+      letter = { ...letter }
+      reads = []
+      queries = []
+      writes = []
+      itemQueries = []
+      failRead = false
+      post = () => { throw new Error('意外写入') }
+      window.fetch = async (url, options = {}) => {
+        const { pathname: path, searchParams } = new URL(url, location.href)
+        if (path === '/api/projects/summary') return Response.json({ projects: [], unassigned: 0 })
+        if (path === '/api/settings/projects') return Response.json({ projects: [] })
+        if (path === '/api/digest') return Response.json({mode:'list', entries:[], counts:{}, task:null})
+        if (path === '/api/threads/summary') return Response.json({count:1})
+        if (path === '/api/settings/sources') return Response.json({ plugins: [
+          { id: 'manual', name: '手动', builtin: true }, { id: 'sample', name: '模拟' }],
+          sources: [{ id: 'sample1', plugin: 'sample', account_id: 'A' }] })
+        if (options.method && options.method !== 'GET') writes.push(path)
+        if (path === '/api/messages/letter/read' && options.method === 'PUT') {
+          reads.push({ body: options.body, visible: !!find('[aria-label="消息详情"] blockquote')?.getClientRects().length })
+          if (failRead) return Response.json({ code: 'storage_busy', message: '本地数据库繁忙', retryable: true,
+            fix: { action: 'retry', label: '重试' }, detail: {} }, { status: 503 })
+          letter.read = true
+          return Response.json({ id: letter.id, read: true })
+        }
+        if (options.method === 'POST') return post(path, options.body && JSON.parse(options.body))
+        if (path === '/api/messages') {
+          queries.push(searchParams)
+          const items = searchParams.has('unread') && letter.read ? [] : [letter]
+          return Response.json({ items, next_cursor: null, total: items.length })
+        }
+        if (path === '/api/messages/letter') return Response.json({
+          ...letter, content: letter.summary, reason: letter.category ? 'manual' : 'unmatched', version: 1,
+          matched_term: null, suggested_term: '', learning_pending: false, writing_preferences: [],
+          item: letter.linked ? item : null,
+        })
+        if (path === '/api/items') return itemPage(searchParams, [item, ...others])
+        if (path.startsWith('/api/items/')) {
+          const id = decodeURIComponent(path.split('/').at(-1))
+          const detail = [item, ...others].find((entry) => entry.id === id)
+          if (detail) return Response.json({ ...detail,
+            finals: detail.final ? [detail.final] : [],
+            verdicts: detail.verdicts.map(row => ({ ...row, artifact_ids: [row.artifact_id] })),
+          })
+        }
+        throw new Error('测试未定义请求 ' + path)
+      }
+      const app = mount(App, { target })
+      try {
+        await click('收件箱')
+        await run(letter)
+        report.textContent = '通过 ' + name
+      } catch (error) {
+        report.textContent = '失败 ' + name + ' ' + error.message
+      } finally {
+        await unmount(app)
+        window.fetch = fetchOriginal
+        if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+        else delete navigator.clipboard
+        history.replaceState(null, '', location.pathname)
+      }
+    }
+
+    const ordinary = { ...message, sensitive: false, category: null, summary: '清单有更新' }
+    const inboxRow = () => find('[aria-label="收件箱列表"] li button')
+    const readState = (row) => document.getElementById(row?.getAttribute('aria-describedby'))?.textContent
+    const summaryWeight = () => getComputedStyle(inboxRow().querySelector('.summary .truncate')).fontWeight
+    const inboxCount = () => button('收件箱').querySelector('[title="未读"]')?.textContent
+
+    const messageBody = () => find('[aria-label="消息详情"] blockquote')
+    const replyInput = () => find('textarea[aria-label="回复正文"]')
+    const replyText = ' 清单收到。\n明天回复。 '
+
+    async function writeReply() {
+      const row = await waitFor(inboxRow, '消息行')
+      row.click()
+      await click('写回复')
+      const input = await waitFor(replyInput, '回复正文')
+      input.value = replyText
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await tick()
+    }
+
+    await test('快捷回复原样复制多行正文，取消后清空，不提交消息或事项', async () => {
+      const copied = []
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async (text) => copied.push(text),
+      } })
+      await writeReply()
+      await click('复制回复')
+      await waitFor(() => find('.toast')?.textContent === '已复制', '复制提示')
+      check(copied.length === 1 && copied[0] === replyText, '回复换行或空白丢失')
+      await click('取消')
+      await click('写回复')
+      check(!replyInput().value && !writes.length, '取消后残留草稿或发生写请求')
+    }, { ...ordinary, read: true })
+
+    await test('剪贴板拒绝后保留回复并选中全部文字', async () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async () => { throw new Error('拒绝访问') },
+      } })
+      await writeReply()
+      await click('复制回复')
+      await waitFor(() => find('[role="alert"]')?.innerText.includes('手动复制'), '手动复制提示')
+      const input = replyInput()
+      check(input.value === replyText && input.selectionStart === 0 && input.selectionEnd === replyText.length,
+        '回复丢失或未选中')
+      check(!writes.length, '复制失败触发了写请求')
+    }, { ...ordinary, read: true })
+
+    for (const [kind, label, category] of [['todo', '待办', 'action'], ['task', '任务', null]]) {
+      await test('未关联的消息显式转为' + label + '后打开详情', async (letter) => {
+        post = (path, data) => {
+          check(path === '/api/messages/letter/classify' && data.version === 1 && data.category === 'action', '转换请求错误')
+          check(data['as_' + kind] === true && !(data.as_todo && data.as_task), '转换类型错误')
+          letter.linked = true
+          letter.category = 'action'
+          item = { ...item, kind, status: 'pending' }
+          return Response.json({ id: letter.id, learning: 'unchanged' })
+        }
+        const row = await waitFor(inboxRow, '消息行')
+        row.click()
+        await waitFor(messageBody, '消息原文')
+        check(button('写回复') && button('转为待办') && button('转为任务'), '缺少处理入口')
+        await click('转为' + label)
+        await waitFor(() => find('[aria-label="事项详情"] h1')?.innerText.includes(item.title), '关联事项详情')
+        check(writes.length === 1, '发生多余提交')
+        check(currentPage(label), '转换后没有进入' + label + '页')
+        await click('收件箱')
+        await click('打开' + label)
+        await waitFor(() => currentPage(label) && find('[aria-label="事项详情"] h1'), '重新打开' + label)
+        check(writes.length === 1, '重复创建了事项')
+      }, { ...ordinary, category, read: true })
+    }
+
+    await test('单独改判为需要处理后留在收件箱，不创建事项', async (letter) => {
+      post = (path, data) => {
+        check(path.endsWith('/classify') && !data.as_task && !data.as_todo && data.category === 'action', '改判触发了转换')
+        letter.category = 'action'
+        return Response.json({ id: letter.id, learning: 'saved' })
+      }
+      const row = await waitFor(inboxRow, '消息行')
+      row.click()
+      await waitFor(messageBody, '消息原文')
+      const group = find('[aria-label="改判"]')
+      const action = [...group.querySelectorAll('button')].find((el) => el.textContent.trim() === '需要处理')
+      action.click()
+      await click('保存分诊')
+      await waitFor(() => find('[aria-label="消息详情"] .status')?.innerText.includes('需要处理'), '改判结果')
+      check(button('转为待办') && writes.length === 1, '单独改判已产生关联')
+    }, { ...ordinary, read: true })
+
+    await test('切换效力保留已核对的匹配词与作用范围，检查输入聚焦到匹配词', async () => {
+      post = () => Response.json({ code: 'invalid_input', message: '请检查匹配词', retryable: false,
+        fix: { action: 'edit_input', label: '检查输入' }, detail: {} }, { status: 422 })
+      const row = await waitFor(inboxRow, '消息行')
+      row.click()
+      await waitFor(messageBody, '消息原文')
+      find('[aria-label="改判"] button').click()
+      await click('以后都这样')
+      const term = () => find('[aria-label="匹配词"]')
+      const scope = () => find('[aria-label="作用范围"]')
+      const control = find('[aria-label="本次修正的效力"]').getBoundingClientRect()
+      check(control.right <= button('保存分诊').getBoundingClientRect().left, '三选一应内嵌在保存按钮左侧')
+      term().value = '清单'
+      term().dispatchEvent(new Event('input', { bubbles: true }))
+      scope().value = 'account'
+      scope().dispatchEvent(new Event('change', { bubbles: true }))
+      await click('设置规则')
+      await click('以后都这样')
+      check(term().value === '清单' && scope().value === 'account', '核对内容丢失')
+      await click('保存分诊')
+      await click('检查输入')
+      check(document.activeElement === term(), '检查输入没有回到匹配词')
+    }, { ...ordinary, read: true })
+
+    await test('普通消息主动查看后标为已读，未读数与待确认数独立', async () => {
+      const row = await waitFor(inboxRow, '未读消息')
+      check(summaryWeight() === '600' && readState(row) === '未读', '未读摘要或辅助说明错误')
+      await waitFor(() => inboxCount() === '1', '未读数')
+      check(reads.length === 0, '预取标记已读')
+      row.click()
+      await waitFor(() => readState(inboxRow()) === '已读', '已读消息')
+      check(summaryWeight() === '500' && reads.length === 1, '已读字重或次数错误')
+      check(reads[0].visible && reads[0].body === '{}', '未展示正文就提交或请求正文错误')
+      await waitFor(() => !inboxCount() && find('[title="待确认"]')?.textContent.includes('1'), '独立计数')
+      check(find('[aria-label="消息详情"] .status').innerText.includes('待确认'), '阅读改变了分诊')
+      await click('刷新')
+      await waitFor(inboxRow, '重新加载的消息')
+      check(reads.length === 1, '刷新重复标记')
+    }, ordinary)
+
+    await test('涉密消息打开详情时保持未读，展开正文才标记一次', async () => {
+      const row = await waitFor(inboxRow, '涉密消息')
+      row.click()
+      await waitFor(() => button('显示正文'), '显示正文')
+      check(!readState(row) && !reads.length, '涉密行额外暴露状态或提前标记')
+      check(!button('写回复') && !button('转为待办') && !button('转为任务'), '涉密操作提前出现')
+      await click('显示正文')
+      await waitFor(() => reads.length === 1 && !inboxCount(), '涉密阅读回执')
+      check(button('写回复') && button('转为待办') && button('转为任务'), '展开后缺少处理入口')
+      check(reads[0].visible, '未显示涉密正文就提交')
+      await click('隐藏正文')
+      await click('显示正文')
+      check(reads.length === 1, '重复展开再次提交')
+    })
+
+    await test('未读可叠加分诊、来源与涉密，阅读后移出结果并保留详情', async () => {
+      await waitFor(inboxRow, '未读消息')
+      await click('未读')
+      await click('待确认')
+      check(find('[aria-label="按来源筛选"]').textContent.includes('模拟 · A'), '缺少来源账号')
+      for (const [label, value] of [['按来源筛选', 'manual'], ['按涉密筛选', 'ordinary']]) {
+        const select = find('[aria-label="' + label + '"]')
+        select.value = value
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+        await tick()
+      }
+      await waitFor(() => queries.some((params) => params.get('unread') === 'true' && params.get('category') === 'pending'
+        && params.get('sensitive') === 'false' && params.get('source') === 'manual'), '联合查询')
+      const row = await waitFor(inboxRow, '匹配的未读消息')
+      row.click()
+      await waitFor(() => {
+        for (const animation of row.closest('li')?.getAnimations() ?? []) animation.finish()
+        return !inboxRow()
+      }, '已读消息移出')
+      check(find('[aria-label="消息详情"] blockquote').innerText === ordinary.summary, '未读筛选清空了正在查看的正文')
+    }, ordinary)
+
+    await test('自动定位和刷新保留未读，标记失败可在原详情重试', async () => {
+      await click('粘贴')
+      const input = find('[aria-label="消息原文"]')
+      input.value = ordinary.summary
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      post = () => Response.json({ id: ordinary.id, replayed: true, sensitive: false })
+      await click('存入收件箱')
+      await waitFor(() => find('[aria-label="消息详情"] blockquote'), '自动定位的消息')
+      await waitFor(() => button('刷新') && !button('刷新').disabled, '列表加载完成')
+      await click('刷新')
+      await waitFor(() => readState(inboxRow()) === '未读', '保留未读')
+      check(!reads.length, '自动定位或刷新标记已读')
+      failRead = true
+      inboxRow().click()
+      await waitFor(() => button('重试'), '阅读失败重试入口')
+      check(readState(inboxRow()) === '未读' && inboxCount() === '1', '失败后误标为已读')
+      failRead = false
+      await click('重试')
+      await waitFor(() => readState(inboxRow()) === '已读', '重试后已读')
+      check(reads.length === 2 && reads.every((entry) => entry.visible), '阅读重试次数错误')
+    }, ordinary)
+
+    await test('展开粘贴自动聚焦，保存失败保留全部输入，重试使用同一编号', async () => {
+      const submissions = []
+      post = (path, data) => {
+        check(path === '/api/messages/manual', '粘贴接口错误')
+        submissions.push(data)
+        return Response.json({ code: 'storage_busy', message: '本地数据库繁忙', retryable: true,
+          fix: { label: '重试', action: 'retry' }, detail: {} }, { status: 503 })
+      }
+      await click('粘贴')
+      const editor = find('[aria-label="消息原文"]')
+      await waitFor(() => document.activeElement === editor, '消息原文焦点')
+      const values = { '消息原文': ' 请确认\n清单 ', '发送者': '林岚', '会话': '项目群' }
+      for (const [field, value] of Object.entries(values)) {
+        const input = find('[aria-label="' + field + '"]')
+        input.value = value
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      find('[role="switch"]').click()
+      await click('存入收件箱')
+      await click('重试')
+      await waitFor(() => submissions.length === 2, '重试请求')
+      check(submissions[0].submission_id === submissions[1].submission_id, '重试更换了编号')
+      check(submissions[1].content === values.消息原文 && submissions[1].sender === '林岚' &&
+        submissions[1].chat_name === '项目群' && submissions[1].sensitive, '输入丢失')
+      check(editor.value === values.消息原文 && find('[role="switch"]').checked, '表单被清空')
+    })
+
+    await test('涉密消息和事项列表仅保留来源和涉密内容', async () => {
+      item.sensitive = true
+      const inbox = await waitFor(() => find('[aria-label="收件箱列表"] li'), '消息行')
+      await click('待办')
+      const row = await waitFor(() => itemList('todo')?.querySelector('li'), '事项行')
+      for (const entry of [inbox, row]) {
+        check(entry.textContent.includes('涉密内容') && entry.textContent.includes('手动'), '缺少脱敏文字')
+        check(!/摘要|清单|林岚|项目群|16:00/.test(entry.outerHTML), '列表泄露内容')
+        check(!entry.querySelector('svg, time'), '涉密行出现图标或时间')
+        check(!entry.querySelector('.dot, [role="img"]') && entry.textContent.replace(/\s/g, '') === '涉密内容手动',
+          '涉密行显示了额外状态')
+      }
+    })
+
+    function color(variable) {
+      const value = getComputedStyle(document.documentElement).getPropertyValue(variable).trim()
+      check(/^#[0-9a-f]{6}$/i.test(value), '缺少颜色 ' + variable)
+      return 'rgb(' + value.slice(1).match(/../g).map((hex) => parseInt(hex, 16)).join(', ') + ')'
+    }
+
+    function checkStatus(container, label, tone) {
+      const state = [...container.querySelectorAll('span')].find((span) => span.textContent.trim() === label)
+      check(state, container.className + ' 缺少状态文字 ' + label)
+      const style = getComputedStyle(state)
+      check(style.color === color('--status-' + tone), label + ' 文字颜色错误')
+      check(style.fontWeight === '500' && style.fontSize === style.getPropertyValue('--fs-note').trim(), label + ' 字阶错误')
+      const dot = container.querySelector('.dot')
+      if (dot) {
+        check(dot.offsetWidth === 6 && dot.offsetHeight === 6, '缺少 6 像素圆点')
+        check(getComputedStyle(dot).backgroundColor === color('--dot-' + tone), label + ' 圆点颜色错误')
+      } else {
+        const box = container.closest('li')?.querySelector('.todo-check')
+        check(box && box.offsetWidth === 18 && box.offsetHeight === 18, '缺少 18 像素圆形勾选框')
+        check(getComputedStyle(box).borderRadius === '50%', '勾选框不是圆形')
+        if (label === '已完成') check(box.classList.contains('done') && !!box.querySelector('svg'), '完成勾选框样式错误')
+        else if (label === '已跳过' || label === '已取消') check(box.classList.contains('idle'), '结束勾选框样式错误')
+        else check(box.getAttribute('role') === 'checkbox' && box.getAttribute('aria-checked') === 'false', '未完成勾选框角色错误')
+      }
+      return state
+    }
+
+    function checkRow(row, state, timestamp) {
+      check(!row.querySelector('svg, [role="img"]'), '列表出现图标')
+      const bounds = row.getBoundingClientRect()
+      check(bounds.height >= 68 && row.scrollWidth <= row.clientWidth, '行高或行宽错误')
+      const time = row.querySelector('time')
+      check(time?.dateTime === timestamp && time.textContent.trim(), '时间丢失')
+      for (const element of [time, state]) {
+        const box = element.getBoundingClientRect()
+        check(box.width > 0 && box.left >= bounds.left && box.right <= bounds.right &&
+          element.getClientRects().length === 1 && element.scrollWidth <= element.clientWidth, '时间或状态被截断')
+      }
+      const summary = row.querySelector('.summary').getBoundingClientRect()
+      const dot = row.querySelector('.dot')
+      const mark = dot ?? row.closest('li')?.querySelector('.todo-check')
+      check(mark, '缺少状态标记')
+      const box = mark.getBoundingClientRect()
+      check(Math.abs(box.top + box.height / 2 - summary.top - summary.height / 2) <= 1.5, '状态标记没有对齐首行')
+      check(state.getBoundingClientRect().top >= summary.bottom, '状态未在第二行')
+    }
+
+    const past = '2000-12-25T09:30:00Z'
+    const future = '2099-12-25T09:30:00Z'
+    for (const [category, label, tone] of [
+      [null, '待确认', 'attn'], ['action', '需要处理', 'active'], ['wait', '可等待', 'wait'], ['info', '无需处理', 'idle'],
+    ]) {
+      const letter = { ...message, category, linked: category === 'action', sensitive: false, sender: '林岚'.repeat(60), summary: '上线清单'.repeat(30) }
+      await test('收件箱列表与详情显示' + label, async () => {
+        item.due_at = past
+        const row = await waitFor(() => find('[aria-label="收件箱列表"] li button'), '消息行')
+        const state = checkStatus(row, label, tone)
+        checkRow(row, state, letter.msg_time)
+        check(row.querySelector('.summary time') && row.querySelector('.metadata').contains(state), '消息两行顺序错误')
+        check(getComputedStyle(row.querySelector('.summary')).color === color('--text'), '摘要带有状态色')
+        row.click()
+        const detail = await waitFor(() => find('[aria-label="消息详情"] .status'), '分诊详情')
+        checkStatus(detail, label, tone)
+        check(getComputedStyle(detail).color === color('--text-2'), '分诊依据带有状态色')
+        if (category === 'action') {
+          const linked = find('[aria-label="消息详情"] h2.status')
+          checkStatus(linked, '进行中', 'bad')
+          check(linked.innerText.includes('已逾期'), '关联事项缺少逾期说明')
+        }
+      }, letter)
+    }
+
+    for (const [status, label, tone, due, overdue] of [
+      ['pending', '待处理', 'attn', future, false], ['in_progress', '进行中', 'active', future, false],
+      ['review', '待验收', 'attn', future, false], ['rejected', '需重做', 'bad', future, false],
+      ['done', '已完成', 'ok', past, false], ['skipped', '已跳过', 'idle', past, false],
+      ['cancelled', '已取消', 'idle', past, false],
+      ['pending', '待处理', 'bad', past, true], ['in_progress', '进行中', 'bad', past, true],
+      ['review', '待验收', 'bad', past, true], ['rejected', '需重做', 'bad', past, true],
+    ]) {
+      await test('事项列表与详情显示' + label + (overdue ? '及逾期提示' : ''), async () => {
+        const kind = ['review', 'rejected'].includes(status) ? 'task' : 'todo'
+        item = { ...item, status, kind, due_at: due, title: '交付物清单'.repeat(30) }
+        await click(itemLabels[kind])
+        const row = await waitFor(() => itemList(kind)?.querySelector('li .entry'), '事项行')
+        function checkDeadline(container) {
+          check(container.innerText.includes('已逾期') === overdue, '逾期提示错误')
+          const time = container.querySelector('time')
+          check(time?.dateTime === due && getComputedStyle(time).color === color(overdue ? '--status-bad' : '--text-2'),
+            '截止时间或颜色错误')
+        }
+        checkRow(row, checkStatus(row, label, tone), due)
+        checkDeadline(row)
+        row.click()
+        const detail = await waitFor(() => find('[aria-label="事项详情"] .status'), '事项状态')
+        checkStatus(detail, label, tone)
+        checkDeadline(detail)
+      })
+    }
+
+    await test('未开始的任务显示待委托，无截止时间时在列表显示创建时间', async () => {
+      item = { ...item, kind: 'task', status: 'pending', due_at: null }
+      await click('任务')
+      const row = await waitFor(() => itemList('task')?.querySelector('li .entry'), '任务行')
+      checkStatus(row, '待委托', 'attn')
+      const time = row.querySelector('time')
+      check(time?.dateTime === item.created_at && time.innerText.includes('创建'), '任务行缺少创建时间')
+      check(!row.innerText.includes('截止') && !row.innerText.includes('已逾期'), '任务行多出截止信息')
+      row.click()
+      const detail = await waitFor(() => find('[aria-label="事项详情"] .status'), '任务状态')
+      checkStatus(detail, '待委托', 'attn')
+      check(!detail.querySelector('time') && !detail.innerText.includes('已逾期'), '任务详情多出截止信息')
+    })
+
+    function example(id, kind, status, fields = {}) {
+      return { ...todo, id, title: id, kind, status, ...fields }
+    }
+
+    const mixed = [
+      example('待处理', 'todo', 'pending'), example('待办已完成', 'todo', 'done'), example('已跳过', 'todo', 'skipped'),
+      example('等答复', 'todo', 'in_progress', { waiting_who: '林岚' }),
+      example('待委托', 'task', 'pending'), example('审阅', 'task', 'review'), example('重做', 'task', 'rejected'),
+      example('编写', 'task', 'in_progress'), example('任务已完成', 'task', 'done'),
+    ]
+
+    await test('侧栏分别计数，跳过与完成均从未结束数扣除', async () => {
+      await waitFor(() => itemCount('待办') === 3 && itemCount('任务') === 4, '分栏计数')
+      check(!button('事项') && button('待办').querySelector('svg').outerHTML !== button('任务').querySelector('svg').outerHTML,
+        '导航未拆分或图标重复')
+      await click('待办')
+      await waitFor(() => visibleRows('todo').length === 5, '全部待办含已跳过')
+      check(itemList('todo').innerText.includes('已跳过'), '全部缺少已跳过待办')
+      await click('已完成')
+      await waitFor(() => visibleRows('todo').length === 1, '已完成待办')
+      check(visibleRows('todo')[0].dataset.id === '待办已完成' && itemCount('待办') === 3, '筛选改变了计数')
+      check(itemQueries.every((params) => ['todo', 'task'].includes(params.get('kind'))), '存在未限定类型的查询')
+    }, message, mixed)
+
+    for (const [kind, expected] of Object.entries({
+      todo: { 全部: 5, 待处理: 1, 进行中: 2, 等待中: 1, 已完成: 1 },
+      task: { 全部: 5, 待委托: 1, 进行中: 1, 待验收: 1, 需重做: 1, 已完成: 1 },
+    })) {
+      const label = itemLabels[kind]
+      await test(label + '页只显示当前类型的选项和匹配结果', async () => {
+        await click(label)
+        const list = await waitFor(() => itemList(kind), label + '列表')
+        const filters = [...list.querySelectorAll('.segments button')]
+        check(filters.map((b) => b.textContent.trim()).join() === Object.keys(expected).join(), '筛选标签错误')
+        for (const control of filters) {
+          const choice = control.textContent.trim()
+          check(control.scrollWidth <= control.clientWidth, choice + '文字超出按钮')
+          control.click()
+          await tick()
+          await waitFor(() => list.querySelector('.scroll[aria-busy="false"]') &&
+            visibleRows(kind).length === expected[choice], label + choice)
+          for (const row of visibleRows(kind)) {
+            check(row.innerText.includes(label + ' · '), '显示了其他类型')
+            if (choice === '等待中') check(row.innerText.includes('林岚'), '未显示等待对象')
+            else if (choice !== '全部') check(row.querySelector('.state-label').innerText === choice, choice + '筛选错误')
+          }
+        }
+      }, message, mixed)
+
+      await test('从' + label + '入口新建并打开对应详情', async () => {
+        post = (path, data) => {
+          check(path === '/api/items' && data.kind === kind, '提交类型不符')
+          item = example(data.id, data.kind, 'pending', { title: data.title, messages: [], source: null })
+          return Response.json({ id: data.id, version: 1 }, { status: 201 })
+        }
+        await click(label)
+        await click('新建' + label)
+        const input = await waitFor(() => find('input[aria-label="事项标题"]'), '新建输入框')
+        check(!find('[aria-label="事项类型"]'), '需要重复选择类型')
+        input.value = '新建的' + label
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        await tick()
+        find('[aria-label="事项详情"] form .primary').click()
+        await waitFor(() => find('[aria-label="事项详情"] h1')?.textContent === input.value, '新建详情')
+        await waitFor(() => itemCount(label) === 1, '新建后的计数')
+        check(currentPage(label) && find('[aria-label="事项详情"] .status').innerText.includes(label), '详情归属错误')
+      })
+    }
+
+    const many = Array.from({ length: 34 }, (_, index) => [
+      example('待办' + index, 'todo', 'pending'), example('任务' + index, 'task', 'in_progress'),
+    ]).flat()
+    await test('两个页面保留各自的筛选、游标、滚动位置和选中项', async () => {
+      const pages = [['todo', '待处理', 220, '待办4'], ['task', '进行中', 460, '任务8']]
+      for (const [kind, filter, top, id] of pages) {
+        await click(itemLabels[kind])
+        await click(filter)
+        await waitFor(() => button('加载更多') && !button('加载更多').disabled, '下一页')
+        await click('加载更多')
+        await waitFor(() => visibleRows(kind).length === 34, '两页结果')
+        const cursor = itemQueries.find((p) => p.get('cursor') === '30' && p.get('kind') === kind)
+        check(cursor?.get('status') === (kind === 'task' ? 'in_progress' : 'pending'), '翻页丢失筛选')
+        const list = itemList(kind)
+        list.querySelector('.scroll').scrollTop = top
+        list.querySelector('[data-id="' + id + '"] .entry').click()
+        await waitFor(() => find('[aria-label="事项详情"] h1')?.textContent === id, '所选详情')
+        if (innerWidth < 1200) await click('返回' + itemLabels[kind])
+      }
+      for (const [kind, filter, top, id] of pages) {
+        await click(itemLabels[kind])
+        const list = await waitFor(() => itemList(kind), itemLabels[kind] + '列表')
+        await waitFor(() => list.querySelector('.scroll[aria-busy="false"]') && visibleRows(kind).length === 34, '已加载页')
+        check(list.querySelector('[aria-pressed="true"]').textContent === filter, '筛选丢失')
+        check(list.querySelector('[aria-current="true"]').closest('li').dataset.id === id, '选中项丢失')
+        check(list.querySelector('.scroll').scrollTop === top, '滚动位置丢失')
+      }
+    }, message, many)
+
+    await test('待委托任务手写到定稿后可从已完成筛选取回', async () => {
+      item = { ...item, kind: 'task', status: 'pending' }
+      post = (path, data) => {
+        if (path === '/api/items/item/artifacts') {
+          check(data.body === final.body, '交付物正文改变')
+          item = { ...item, version: 4, status: 'in_progress', artifacts: [final] }
+          return Response.json({ artifact_id: final.id, version: 1, learning: 'unchanged' })
+        }
+        if (path === '/api/operations') {
+          check(data.target_id === item.id && data.params.action === 'manual' && data.params.closed, '手写决定错误')
+          return Response.json({ id: 'op', status: 'proposed', pins: { context_version: 1 },
+            preview: { name: final.name, version: 1, message_count: 1, closed: true } })
+        }
+        check(path === '/api/operations/op/confirm', '意外操作')
+        item = { ...item, final, status: 'done', verdicts: [{ artifact_id: final.id }] }
+        return Response.json({ status: 'done', receipt: { artifact_id: final.id } })
+      }
+      await openItem()
+      const input = find('[aria-label="交付物正文"]')
+      input.value = final.body
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await tick()
+      await click('保存交付物')
+      await click('通过并完成')
+      await click('确认')
+      await waitFor(() => button('复制定稿') && itemCount('任务') === 0, '定稿和计数')
+      if (innerWidth < 1200) await click('返回任务')
+      await click('已完成')
+      const row = await waitFor(() => itemList('task').querySelector('li .entry'), '已完成任务')
+      row.click()
+      await waitFor(() => find('[aria-label="定稿"]')?.value === final.body, '重新取回定稿')
+    })
+
+    await test('停留在详情时越过截止时间，完成后解除逾期', async () => {
+      item.due_at = new Date(Date.now() + 500).toISOString()
+      post = (path, data) => {
+        check(data.action === 'complete', '未执行完成动作')
+        item.status = 'done'
+        return Response.json({ id: item.id, version: 4 })
+      }
+      await openItem()
+      const detail = () => find('[aria-label="事项详情"] .status')
+      check(!detail().innerText.includes('已逾期'), '提前标为逾期')
+      await new Promise((resolve) => setTimeout(resolve, 1600))
+      check(detail().innerText.includes('已逾期'), '跨过截止时间后未刷新')
+      checkStatus(detail(), '进行中', 'bad')
+      check(!button('完成'), '仍有底栏完成按钮')
+      await click('完成待办')
+      await waitFor(() => detail()?.innerText.includes('已完成'), '完成后的状态')
+      check(!detail().innerText.includes('已逾期'), '完成后仍标为逾期')
+      checkStatus(detail(), '已完成', 'ok')
+      const title = find('[aria-label="事项详情"] h1')
+      check(title?.classList.contains('struck') && getComputedStyle(title).textDecorationLine.includes('line-through'), '完成的待办标题未划掉')
+      check(!button('完成待办'), '完成后仍可再次勾选')
+    })
+
+    await test('待办列表勾选圆形框即完成并划掉标题，不打开详情', async () => {
+      const posts = []
+      post = (path, data) => {
+        posts.push([path, data.action, data.version])
+        item = { ...item, status: 'done', version: item.version + 1 }
+        return Response.json({ id: item.id, version: item.version })
+      }
+      await click('待办')
+      const row = await waitFor(() => itemList('todo')?.querySelector('li[data-id]'), '待办行')
+      const box = row.querySelector('.todo-check')
+      check(box?.getAttribute('role') === 'checkbox' && box.getAttribute('aria-checked') === 'false', '缺少圆形勾选框')
+      const size = box.getBoundingClientRect()
+      check(size.width === 18 && size.width === size.height, '勾选框尺寸或形状错误')
+      check(!find('[aria-label="事项详情"] h1'), '勾选前已打开详情')
+      box.click()
+      const done = await waitFor(() => row.querySelector('.todo-check.done'), '已完成的勾选框')
+      check(!!done.querySelector('svg'), '完成后未显示对勾')
+      const title = row.querySelector('.summary .truncate')
+      check(getComputedStyle(title).textDecorationLine.includes('line-through'), '完成后标题未划掉')
+      check(!find('[aria-label="事项详情"] h1'), '勾选不应打开详情')
+      check(posts.length === 1 && posts[0].join() === '/api/items/item/actions,complete,3', '完成动作参数不符')
+    })
+
+    await test('转任务沿用编号、来源、截止时间和进度', async () => {
+      post = (path, data) => {
+        check(path === '/api/items/item/actions' && data.version === 3 && data.action === 'promote', '未沿用事项')
+        check(Object.keys(data).length === 2, '不应覆盖其他字段')
+        item = { ...item, version: 4, kind: 'task' }
+        return Response.json({ id: item.id, version: 4 })
+      }
+      await openItem()
+      const detail = () => find('[aria-label="事项详情"]')
+      const deadline = detail().querySelector('time[datetime="' + todo.due_at + '"]')
+      check(deadline, '缺少截止时间')
+      await click('转为任务')
+      await waitFor(() => detail()?.innerText.includes('进行中 · 任务'), '进行中任务')
+      check(detail().innerText.includes('林岚') && detail().innerText.includes('请核对新版清单'), '来源丢失')
+      check(detail().querySelector('time').dateTime === todo.due_at, '截止时间变化')
+      check(!button('完成'), '任务可直接完成')
+      check(currentPage('任务'), '转换后任务页未打开')
+      await waitFor(() => itemCount('任务') === 1 && itemCount('待办') === 0, '转换后的两项计数')
+      await click('待办')
+      await waitFor(() => !visibleRows('todo').length && !find('[aria-label="事项详情"] h1'), '移出原待办')
+    })
+
+    await test('跳过待办先说明后果，取消不会提交，再确认只执行一次普通动作', async () => {
+      const posts = []
+      post = (path, data) => {
+        posts.push([path, data.action])
+        item.status = 'skipped'
+        return Response.json({ id: item.id, version: 4 })
+      }
+      await openItem()
+      await click('跳过')
+      const prompt = await waitFor(() => find('[aria-labelledby="skip-title"]'), '跳过确认面板')
+      check(!find('dialog[open]') && button('就这一次').getAttribute('aria-pressed') === 'true', '跳过应在原位默认就这一次')
+      check(prompt.innerText.includes('全部') && posts.length === 0, '未说明后果或提前跳过')
+      await click('取消')
+      check(posts.length === 0, '取消时提交了动作')
+      await click('跳过')
+      await click('确认跳过')
+      await waitFor(() => target.innerText.includes('已跳过'), '跳过后的状态')
+      check(posts.length === 1 && posts[0].join() === '/api/items/item/actions,skip', '跳过动作不符')
+    })
+
+    await test('取消事项先说明后果，返回不提交，确认后只执行一次普通动作', async () => {
+      const posts = []
+      post = (path, data) => {
+        posts.push([path, data.action])
+        item.status = 'cancelled'
+        return Response.json({ id: item.id, version: 4 })
+      }
+      await openItem()
+      await click('取消待办')
+      const prompt = await waitFor(() => find('[aria-labelledby="cancel-title"]'), '取消确认面板')
+      check(!find('dialog[open]') && prompt.innerText.includes('全部') && posts.length === 0, '取消前未说明后果')
+      await click('返回')
+      check(posts.length === 0 && !find('[aria-labelledby="cancel-title"]'), '返回时状态错误')
+      await click('取消待办')
+      await click('确认取消')
+      await waitFor(() => find('[aria-label="事项详情"] .status')?.innerText.includes('已取消'), '取消后的状态')
+      check(posts.length === 1 && posts[0].join() === '/api/items/item/actions,cancel', '取消动作不符')
+    })
+
+    await test('冲突后重看最新版本，保留标题和说明', async () => {
+      post = () => {
+        item = { ...item, version: 4, title: '另一页的标题' }
+        return Response.json({ code: 'stale_version', message: '已在另一页修改', retryable: false,
+          fix: { label: '查看最新记录', action: 'show_latest' }, detail: {} }, { status: 409 })
+      }
+      await openItem()
+      await click('编辑')
+      const values = { '事项标题': '本地标题', '事项说明': '本地修改\n完整保留' }
+      for (const [field, value] of Object.entries(values)) {
+        const input = find('[aria-label="' + field + '"]')
+        input.value = value
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      await click('保存修改')
+      await click('查看最新记录')
+      await waitFor(() => target.innerText.includes('另一页的标题'), '另一页的标题')
+      for (const [field, value] of Object.entries(values)) {
+        check(find('[aria-label="' + field + '"]').value === value, '本地修改被覆盖')
+      }
+    })
+
+    await test('返回任务页时取回另一页保存的新版，保留本地未保存的正文', async () => {
+      item = { ...item, kind: 'task', artifacts: [final] }
+      await openItem()
+      const editor = () => find('textarea[aria-label="交付物正文"]')
+      check(editor().value === final.body, '最初版本错误')
+      await click('待办')
+      await waitFor(() => currentPage('待办'), '待办页')
+      item = { ...item, version: 4, artifacts: [final, candidate] }
+      await click('任务')
+      await waitFor(() => editor()?.value === candidate.body, '另一页保存的新版正文')
+      editor().value = '本地尚未保存'
+      editor().dispatchEvent(new Event('input', { bubbles: true }))
+      await tick()
+      await click('待办')
+      await waitFor(() => currentPage('待办'), '待办页')
+      await click('任务')
+      await waitFor(editor, '编辑中的任务')
+      check(editor().value === '本地尚未保存', '切换页面丢失了本地修改')
+    })
+
+    await test('交付物冲突时保留本地修改，重看后重新进入同一事项也保留', async () => {
+      item = { ...item, kind: 'task', artifacts: [final] }
+      post = () => {
+        item = { ...item, version: 4, artifacts: [final, candidate] }
+        return Response.json({ code: 'stale_version', message: '另一页已保存新版', retryable: false,
+          fix: { label: '查看最新记录', action: 'show_latest' }, detail: {} }, { status: 409 })
+      }
+      await openItem()
+      const editor = () => find('textarea[aria-label="交付物正文"]')
+      editor().value = '我的修改'
+      editor().dispatchEvent(new Event('input', { bubbles: true }))
+      await click('保存交付物')
+      await click('查看最新记录')
+      await waitFor(() => target.innerText.includes(candidate.body), '另一页的交付物')
+      await click('收件箱')
+      await click('任务')
+      await waitFor(editor, '交付物编辑区')
+      check(editor().value === '我的修改', '重看后本地交付物丢失')
+    })
+
+    await test('剪贴板拒绝时，手选的是定稿而非新候选', async () => {
+      item = { ...item, kind: 'task', artifacts: [final, candidate], final, verdicts: [{ artifact_id: 'a' }] }
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: () => Promise.reject(new Error('拒绝')),
+      } })
+      await openItem()
+      await click('复制定稿')
+      await waitFor(() => target.innerText.includes('手动复制'), '复制失败说明')
+      const text = find('textarea[aria-label="定稿"]')
+      check(text.readOnly && text.value === final.body, '定稿不能手选')
+      check(text.selectionStart === 0 && text.selectionEnd === final.body.length, '未选中完整定稿')
+    })
+
+    await test('确认旧版时面板显示失败，重新查看后显示最新交付物', async () => {
+      item = { ...item, kind: 'task', artifacts: [final] }
+      const posts = []
+      post = (path) => {
+        posts.push(path)
+        if (path === '/api/operations') return Response.json({ id: 'old', status: 'proposed', pins: { context_version: 1 },
+          preview: { name: final.name, version: 1, message_count: 1, closed: true } })
+        if (path.endsWith('/cancel')) return Response.json({ status: 'cancelled' })
+        item = { ...item, version: 4, artifacts: [final, candidate] }
+        return Response.json({ code: 'artifact_changed', message: '交付物已过期，请重看最新版本后再决定。',
+          fix: { label: '查看最新记录', action: 'show_latest' }, retryable: false, detail: {} }, { status: 409 })
+      }
+      await openItem()
+      await click('通过并完成')
+      await click('确认')
+      await waitFor(() => find('dialog[open]')?.innerText.includes('交付物已过期'), '过期原因')
+      await click('重新查看')
+      await waitFor(() => find('textarea[aria-label="交付物正文"]').value === candidate.body, '新交付物')
+      check(posts.at(-1) === '/api/operations/old/cancel', '未取消旧提案')
+    })
+
+    await test('重做时核对新增的实质来信，保留上次主动排除的输入', async () => {
+      item = { ...item, kind: 'task', status: 'rejected', context_version: 2,
+        delegate_endpoint: { id: 'local', model: 'test', external: false },
+        latest_run: { id: 'run', state: 'succeeded', attempt: 1, brief_version: 1, context_version: 1,
+          usage: { steps: 1, seconds: 1, output_chars: 6, tokens: 10 },
+          budget: { max_steps: 10, max_minutes: 1, max_tokens: 1000, max_output_chars: 500 } },
+        brief: { version: 1, goal: '核对排期', permissions: ['model'], inputs: [], deliverables: [{ name: '草稿', kind: 'text' }],
+          constraints: { max_steps: 10, max_minutes: 1, max_tokens: 1000, max_output_chars: 500 },
+          acceptance: [{ id: 'a', type: 'manual', text: '核对时间' }] },
+        messages: [{ ...item.messages[0], material: true, new_material: false },
+          { ...item.messages[0], id: 'new', role: 'related', content: '周五回复', material: true, new_material: true }],
+      }
+      await openItem()
+      await click('重做')
+      const inputs = [...target.querySelectorAll('.brief input[type="checkbox"]')]
+      check(writes.length === 0 && !inputs[0]?.checked && inputs[1]?.checked, '重做直接执行或覆盖了用户选择')
+    })
+
+    await test('手写稿上下文过期时先核对并保存相同正文，再提交新版', async () => {
+      item = { ...item, kind: 'task', context_version: 2, artifacts: [final] }
+      post = (path, data) => {
+        check(path.endsWith('/artifacts') && data.body === final.body, '核对时正文改变')
+        const saved = { ...final, id: 'updated', version: 2, context_version: 2 }
+        item = { ...item, version: 4, artifacts: [final, saved] }
+        return Response.json({ artifact_id: saved.id, version: 2, learning: 'unchanged' })
+      }
+      await openItem()
+      check(!button('通过') && target.innerText.includes('关联消息有更新'), '旧版仍可提交')
+      await click('保存交付物')
+      await waitFor(() => button('通过') && target.innerText.includes('上下文第 2 版'), '核对后的新版')
+    })
+
+    await test('手写交付物的快捷键只打开确认面板', async () => {
+      item = { ...item, kind: 'task', artifacts: [candidate] }
+      const requests = []
+      post = (path) => {
+        requests.push(path)
+        return Response.json({ id: 'op', status: 'proposed', pins: { context_version: 1 },
+          preview: { name: candidate.name, version: 2, message_count: 1, closed: true } })
+      }
+      await openItem()
+      const key = () => new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })
+      find('[aria-label="交付物正文"]').dispatchEvent(key())
+      await waitFor(() => find('dialog[open]'), '快捷键打开的确认面板')
+      check(!button('确认').dispatchEvent(key()), '确认按钮仍响应快捷键')
+      check(requests.join() === '/api/operations', '提前提交决定')
+    })
+
+    await test('确认前可取消，效果核对失败在原面板重试同一提案', async () => {
+      item = { ...item, kind: 'task', artifacts: [candidate] }
+      const calls = []
+      let id = 0
+      post = (path, data) => {
+        calls.push(path)
+        if (path === '/api/operations') {
+          check(data.params.artifact_id === 'b' && data.params.closed && data.params.action === 'manual', '决定错误')
+          return Response.json({ id: String(++id), status: 'proposed', pins: { context_version: 1 },
+            preview: { name: candidate.name, version: 2, message_count: 1, closed: true } })
+        }
+        check(data === undefined, '确认与取消请求必须无正文')
+        if (path.endsWith('/cancel')) return Response.json({ status: 'cancelled' })
+        if (calls.length === 4) return Response.json({ status: 'error', receipt: {
+          code: 'effect_missed', message: '验收结果未保存', fix: { action: 'retry', label: '重试' }, retryable: true, detail: {},
+        } })
+        item = { ...item, final: candidate, status: 'done', verdicts: [{ artifact_id: 'b' }] }
+        return Response.json({ status: 'done', receipt: { artifact_id: 'b' } })
+      }
+      await openItem()
+      await click('通过并完成')
+      const dialog = await waitFor(() => find('dialog[open]'), '确认面板')
+      check(dialog.innerText.includes('第 2 版') && calls.length === 1, '缺少预览或提前确认')
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+      await waitFor(() => !find('dialog[open]'), '取消后关闭面板')
+      await click('通过并完成')
+      await click('确认')
+      await waitFor(() => find('dialog[open]')?.innerText.includes('验收结果未保存'), '面板内失败提示')
+      await click('重试')
+      await waitFor(() => button('复制定稿'), '定稿')
+      check(calls.join() === ['/api/operations', '/api/operations/1/cancel', '/api/operations',
+        '/api/operations/2/confirm', '/api/operations/2/confirm'].join(), '提案编号不符')
+    })
+    results.dataset.theme = document.documentElement.dataset.theme
+    results.dataset.viewport = innerWidth + 'x' + innerHeight
+    results.dataset.finished = 'true'
+  </script>
+</html>
