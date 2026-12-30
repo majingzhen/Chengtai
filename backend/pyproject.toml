@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "chengtai"
 version = "0.2.0"
+license = "MIT"
 description = "澄台 · 本地 AI 工作伙伴"
 requires-python = ">=3.11"
 dependencies = [

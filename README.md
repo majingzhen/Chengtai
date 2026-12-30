@@ -4,7 +4,7 @@
 
 你可以全程手写，也可以让模型起草回复，或把需要读文件、运行命令、改代码的任务交给本地 Agent。交付后由你检查内容、打回重做或确认定稿。
 
-**当前版本** `0.2.0` · **界面** 中文，支持浅色和深色 · **存储** 本机 SQLite 和文件目录
+**当前版本** `0.2.0` · **界面** 中文，支持浅色和深色 · **存储** 本机 SQLite 和文件目录 · **许可证** [MIT](LICENSE)
 
 **[下载 Windows 64 位桌面版](https://github.com/majingzhen/Chengtai/releases/download/v0.2.0/Chengtai.exe)** · [发布说明与文件校验](https://github.com/majingzhen/Chengtai/releases/tag/v0.2.0) · [反馈问题](https://github.com/majingzhen/Chengtai/issues)
 
@@ -443,4 +443,4 @@ npm.cmd --prefix frontend run test:e2e -- --workers=2
 
 ## 许可证
 
-项目许可证待维护者确定。各第三方依赖遵循其各自的许可证。
+澄台采用 [MIT 许可证](LICENSE)，允许使用、修改、分发和商用。分发软件副本或其重要部分时，请保留版权声明和许可声明。第三方依赖遵循各自的许可证。

@@ -39,6 +39,7 @@ def build_backend(work: Path, frontend: Path) -> Path:
         "--icon", ROOT / "scripts" / "Chengtai.ico",
         "--python-option", "X utf8",
         "--collect-data", "chengtai", "--collect-submodules", "chengtai.plugins",
+        "--add-data", f"{ROOT / 'LICENSE'}:.",
         "--add-data", f"{frontend}:frontend/dist", target / "chengtai" / "__main__.py",
     ], cwd=work, check=True)
     return work / "dist" / "Chengtai.exe"
